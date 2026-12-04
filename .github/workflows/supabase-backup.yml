@@ -1014,7 +1014,7 @@ jobs:
             if (backupFailures.length) {
               console.warn(`PARTIAL BACKUP: ${backupFailures.length} database(s) were skipped after their own backup errors. All other generated backup sets were still uploaded and verified.`);
               for (const failure of backupFailures) {
-                console.warn(`SKIPPED DATABASE [${failure.slug}]: ${String(failure.error || 'Backup failed').split(/\\r?\\n/, 1)[0]}`);
+                console.warn(`SKIPPED DATABASE [${failure.slug}]: ${String(failure.error || 'Backup failed').split(/\r?\n/, 1)[0]}`);
               }
             }
 
@@ -1029,11 +1029,11 @@ jobs:
             if (backupFailures.length) {
               summary.push('', '### Skipped databases');
               for (const failure of backupFailures) {
-                summary.push(`- ${failure.slug}: ${String(failure.error || 'Backup failed').split(/\\r?\\n/, 1)[0]}`);
+                summary.push(`- ${failure.slug}: ${String(failure.error || 'Backup failed').split(/\r?\n/, 1)[0]}`);
               }
             }
             if (process.env.GITHUB_STEP_SUMMARY) {
-              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join('\\n') + '\\n');
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join('\n') + '\n');
             }
 
             // A database-specific backup failure must not hide the verified backups for healthy
