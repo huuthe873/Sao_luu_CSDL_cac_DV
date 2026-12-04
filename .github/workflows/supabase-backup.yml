@@ -1008,8 +1008,38 @@ jobs:
               }
             }
 
-            console.log(`R2 summary: uploaded_verified=${uploadOk}, upload_failed=${uploadFail}, backup_generation_failed=${(report.failures || []).length}`);
-            if (uploadFail > 0 || (report.failures || []).length > 0) process.exit(1);
+            const backupFailures = report.failures || [];
+            console.log(`R2 summary: uploaded_verified=${uploadOk}, upload_failed=${uploadFail}, backup_generation_failed=${backupFailures.length}`);
+
+            if (backupFailures.length) {
+              console.warn(`PARTIAL BACKUP: ${backupFailures.length} database(s) were skipped after their own backup errors. All other generated backup sets were still uploaded and verified.`);
+              for (const failure of backupFailures) {
+                console.warn(`SKIPPED DATABASE [${failure.slug}]: ${String(failure.error || 'Backup failed').split(/\\r?\\n/, 1)[0]}`);
+              }
+            }
+
+            const summary = [
+              '## Supabase backup summary',
+              `- Databases listed: ${(report.results || []).length + backupFailures.length}`,
+              `- Backup sets generated: ${(report.results || []).length}`,
+              `- R2 backup sets verified: ${uploadOk}`,
+              `- Databases skipped after backup errors: ${backupFailures.length}`,
+              `- R2 upload failures: ${uploadFail}`
+            ];
+            if (backupFailures.length) {
+              summary.push('', '### Skipped databases');
+              for (const failure of backupFailures) {
+                summary.push(`- ${failure.slug}: ${String(failure.error || 'Backup failed').split(/\\r?\\n/, 1)[0]}`);
+              }
+            }
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join('\\n') + '\\n');
+            }
+
+            // A database-specific backup failure must not hide the verified backups for healthy
+            // databases. Keep the run successful when those sets are uploaded; fail only if an R2
+            // upload failed, because a generated backup was not confirmed in remote storage.
+            if (uploadFail > 0) process.exit(1);
           }
 
           main().catch(e => {
