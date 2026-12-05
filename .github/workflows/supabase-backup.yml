@@ -999,8 +999,9 @@ jobs:
                 '--retries', '5', '--low-level-retries', '10',
                 '--contimeout', '30s', '--timeout', '2m'
               ]);
+              const directoryEntries = JSON.parse(directories.stdout || '[]');
               const slugs = [...new Set([
-                ...directories.stdout.split(/\\r?\\n/).filter(Boolean).map(x => x.replace(/\\/$/, '')),
+                ...directoryEntries.map(x => String(x.Path || x.Name || '').replace(/\\/$/, '')),
                 ...successfulSlugs
               ])].filter(x => /^[A-Za-z0-9_-]+$/.test(x));
               console.log(`Retention scan: directories=${slugs.length}, retention_days=${retentionDays}, min_complete_sets_per_school=1`);
