@@ -943,6 +943,7 @@ jobs:
           }
 
           async function cleanupOrphansInDir(remoteDir, slug, label, initialFiles, completeCount) {
+            // Never risk removing the last restorable backup for this slug.
             if (completeCount < 1) {
               console.warn(`Orphan cleanup preserved [${slug}]: no complete restore point exists.`);
               return;
@@ -958,30 +959,35 @@ jobs:
             }
 
             const cutoff = Date.now() - retentionDays * 86400 * 1000;
+            let deletedFiles = 0;
             for (const [base, parts] of groups) {
               const complete = parts.has('bundle') && parts.has('sha256') && parts.has('manifest');
-              if (complete) continue;
+              if (complete) continue; // Complete sets are handled by cleanupCompleteRetention.
               const times = [...parts.values()].map(f => new Date(f?.ModTime).getTime());
               if (times.some(t => !Number.isFinite(t)) || Math.max(...times) >= cutoff) continue;
 
-              // Orphan fragments are not restorable; delete only while a complete set exists.
+              // Incomplete sets cannot be restored. Remove their known managed files after retention.
+              // Order metadata first and the large dump last; stop and fail visibly on any error.
               for (const kind of ['manifest', 'sha256', 'bundle']) {
                 const file = parts.get(kind);
                 if (!file) continue;
                 const name = String(file.Path || file.Name || '');
+                const remote = `${remoteDir}/${name}`;
                 try {
                   await run('rclone', [
-                    'deletefile', `${remoteDir}/${name}`, '--s3-no-check-bucket',
+                    'deletefile', remote, '--s3-no-check-bucket',
                     '--retries', '5', '--low-level-retries', '10',
                     '--contimeout', '30s', '--timeout', '2m'
                   ]);
-                  console.log(`Orphan cleanup deleted [${label}]: ${remoteDir}/${name}`);
+                  console.log(`Orphan cleanup deleted [${label}]: ${remote}`);
+                  deletedFiles++;
                 } catch (e) {
                   console.error(`Orphan DELETE FAILED [${label}] ${name}: ${String(e.message || e).slice(0, 1500)}`);
-                  throw new Error(`Orphan deletion failed for ${remoteDir}/${name}`);
+                  throw new Error(`Orphan deletion failed for ${remote}`);
                 }
               }
             }
+            console.log(`Orphan cleanup summary [${slug}]: complete_sets_preserved_at_least=1, orphan_files_deleted=${deletedFiles}`);
           }
 
           async function main() {
