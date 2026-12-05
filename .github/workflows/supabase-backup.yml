@@ -1016,7 +1016,7 @@ jobs:
               ]);
               const directoryEntries = JSON.parse(directories.stdout || '[]');
               const slugs = [...new Set([
-                ...directoryEntries.map(x => String(x.Name || x.Path || '').replace(/\\/$/, '')),
+                ...directoryEntries.map(x => String(x.Name || x.Path || '').replace(/\/$/, ''),
                 ...successfulSlugs
               ])].filter(x => /^[A-Za-z0-9_-]+$/.test(x));
               console.log(`Retention scan: directories=${slugs.length}, retention_days=${retentionDays}, min_complete_sets_per_school=1`);
