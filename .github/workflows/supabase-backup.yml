@@ -919,7 +919,7 @@ jobs:
               const times = parts.map(f => new Date(f?.ModTime).getTime());
               if (times.some(t => !Number.isFinite(t)) || Math.max(...times) >= cutoff) continue;
 
-              // Delete the bundle last, so a failed sidecar deletion leaves the dump recoverable.
+              // Delete sidecars first. The retained newest complete set is never targeted.
               let ok = true;
               for (const suffix of ['.manifest.json', '.sha256', '']) {
                 const remote = `${remoteDir}/${item.name}${suffix}`;
@@ -933,7 +933,7 @@ jobs:
                 } catch (e) {
                   ok = false;
                   console.error(`Retention DELETE FAILED for ${remote}: ${String(e.message || e).slice(0, 1500)}`);
-                  break;
+                  throw new Error(`Retention deletion failed for ${remote}`);
                 }
               }
               if (ok) deleted++;
@@ -978,7 +978,7 @@ jobs:
                   console.log(`Orphan cleanup deleted [${label}]: ${remoteDir}/${name}`);
                 } catch (e) {
                   console.error(`Orphan DELETE FAILED [${label}] ${name}: ${String(e.message || e).slice(0, 1500)}`);
-                  break;
+                  throw new Error(`Orphan deletion failed for ${remoteDir}/${name}`);
                 }
               }
             }
@@ -1018,6 +1018,7 @@ jobs:
                   }
                 } catch (e) {
                   console.error(`Retention FAILED [${slug}]: ${String(e.message || e).slice(0, 3000)}`);
+                  throw e;
                 }
               }
             } else {
