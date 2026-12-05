@@ -26,7 +26,7 @@ env:
   BACKUP_FORMAT: supabase-cli-r2-v1
   BACKUP_PREFIX: database_backups
   RETENTION_DAYS: '15'
-  MIN_BACKUPS_PER_SCHOOL: '3'
+  MIN_BACKUPS_PER_SCHOOL: '1'
   SUPABASE_CLI_VERSION: '2.117.0'
 
 jobs:
@@ -890,37 +890,42 @@ jobs:
           async function cleanupCompleteRetention(slug) {
             const remoteDir = `r2:${bucket}/${prefix}/${slug}`;
             const files = await listRemoteFiles(remoteDir);
-            const byName = new Map(files.map(f => [f.Path, f]));
+            const byName = new Map(files.map(f => [String(f.Path || f.Name || ''), f]));
             const bundles = files
-              .map(f => ({ file: f, info: managedArtifactInfo(String(f.Path || ''), slug) }))
+              .map(f => ({ file: f, info: managedArtifactInfo(String(f.Path || f.Name || ''), slug) }))
               .filter(x => x.info?.kind === 'bundle')
-              .filter(x => byName.has(`${x.file.Path}.sha256`) && byName.has(`${x.file.Path}.manifest.json`))
-              // Sort by parsed snapshot time, not lexical filename order. v12 includes milliseconds;
-              // v11/v7 remain fully backward compatible.
-              .sort((a, b) => b.info.epochMs - a.info.epochMs || String(b.file.Path).localeCompare(String(a.file.Path)))
-              .map(x => x.file);
+              .filter(x => byName.has(`${x.file.Path || x.file.Name}.sha256`) && byName.has(`${x.file.Path || x.file.Name}.manifest.json`))
+              .sort((a, b) => b.info.epochMs - a.info.epochMs || String(b.file.Path || b.file.Name).localeCompare(String(a.file.Path || a.file.Name)));
             const cutoff = Date.now() - retentionDays * 86400 * 1000;
-            const keep = new Set(bundles.slice(0, minKeep).map(f => f.Path));
-            for (const b of bundles) {
-              if (keep.has(b.Path)) continue;
-              // Delete only when ALL THREE members of the complete set are older than retention.
-              const parts = [b, byName.get(`${b.Path}.sha256`), byName.get(`${b.Path}.manifest.json`)];
+            // Always preserve the newest complete, restorable backup, even when it is older than retention.
+            const newestComplete = bundles[0];
+            let deleted = 0;
+            for (const { file, info } of bundles) {
+              const bundleName = String(file.Path || file.Name || '');
+              if (!bundleName || bundleName === String(newestComplete?.file.Path || newestComplete?.file.Name || '')) continue;
+              const parts = [file, byName.get(`${bundleName}.sha256`), byName.get(`${bundleName}.manifest.json`)];
               const times = parts.map(f => new Date(f?.ModTime).getTime());
               if (times.some(t => !Number.isFinite(t))) {
-                console.warn(`Retention skipped ${b.Path}: invalid ModTime on one or more artifacts.`);
+                console.warn(`Retention skipped ${bundleName}: invalid ModTime on one or more artifacts.`);
                 continue;
               }
               if (Math.max(...times) >= cutoff) continue;
+              // Delete sidecars first; retain the bundle if any deletion fails to avoid losing the restore point.
+              let setDeleted = true;
               for (const suffix of ['.manifest.json', '.sha256', '']) {
-                const remote = `${remoteDir}/${b.Path}${suffix}`;
+                const remote = `${remoteDir}/${bundleName}${suffix}`;
                 try {
                   await run('rclone', ['deletefile', remote, '--s3-no-check-bucket']);
                   console.log(`Retention deleted complete-set artifact: ${remote}`);
                 } catch (e) {
+                  setDeleted = false;
                   console.warn(`Retention warning for ${remote}: ${String(e.message || e).slice(0, 1000)}`);
+                  break;
                 }
               }
+              if (setDeleted) deleted++;
             }
+            console.log(`Retention summary [${slug}]: complete_sets=${bundles.length}, deleted_sets=${deleted}, preserved_newest=${newestComplete ? String(newestComplete.file.Path || newestComplete.file.Name) : 'none'}`);
           }
 
           async function cleanupOrphansInDir(remoteDir, slug, label, days = retentionDays) {
@@ -983,29 +988,32 @@ jobs:
                 successfulSlugs.add(item.slug);
               } else uploadFail++;
             }
-            // Preserve the existing complete-backup retention policy exactly:
-            // only a slug with a newly verified upload is allowed to age out old
-            // COMPLETE sets. This prevents a failed backup run from reducing recovery depth.
-            for (const slug of successfulSlugs) {
-              try { await cleanupCompleteRetention(slug); }
-              catch (e) { console.warn(`Complete-set cleanup warning [${slug}]: ${String(e.message || e).slice(0, 3000)}`); }
-            }
 
-            // Orphan files in the main backup directory are not valid restore points, so
-            // they may be cleaned even when today's backup for that slug failed. Limit
-            // this to slugs present in the current D1-driven report, require age >
-            // RETENTION_DAYS, and only touch this workflow's exact backup naming family.
-            const knownSlugs = new Set([
-              ...(report.results || []).map(x => String(x.slug || '')),
-              ...(report.failures || []).map(x => String(x.slug || ''))
-            ].filter(x => /^[A-Za-z0-9_-]+$/.test(x)));
-
-            for (const slug of knownSlugs) {
-              try {
-                await cleanupOrphansInDir(`r2:${bucket}/${prefix}/${slug}`, slug, 'main');
-              } catch (e) {
-                console.warn(`Orphan cleanup warning [main] [${slug}]: ${String(e.message || e).slice(0, 3000)}`);
+            // Only age out complete restore points after at least one new backup was verified.
+            // Scan every school directory in the configured R2 prefix so removed/renamed D1 slugs
+            // cannot leave old backups behind indefinitely.
+            if (uploadOk > 0) {
+              const root = `r2:${bucket}/${prefix}`;
+              const directories = await run('rclone', [
+                'lsjson', root, '--dirs-only', '--s3-no-check-bucket',
+                '--retries', '5', '--low-level-retries', '10',
+                '--contimeout', '30s', '--timeout', '2m'
+              ]);
+              const slugs = [...new Set([
+                ...directories.stdout.split(/\\r?\\n/).filter(Boolean).map(x => x.replace(/\\/$/, '')),
+                ...successfulSlugs
+              ])].filter(x => /^[A-Za-z0-9_-]+$/.test(x));
+              console.log(`Retention scan: directories=${slugs.length}, retention_days=${retentionDays}, min_complete_sets_per_school=1`);
+              for (const slug of slugs) {
+                try {
+                  await cleanupCompleteRetention(slug);
+                  await cleanupOrphansInDir(`${root}/${slug}`, slug, 'main');
+                } catch (e) {
+                  console.warn(`Retention warning [${slug}]: ${String(e.message || e).slice(0, 3000)}`);
+                }
               }
+            } else {
+              console.warn('Retention skipped: no new R2 backup set was verified; existing recovery points were preserved.');
             }
 
             const backupFailures = report.failures || [];
