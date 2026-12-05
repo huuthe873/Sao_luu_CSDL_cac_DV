@@ -703,7 +703,7 @@ jobs:
           const bucket = process.env.R2_BUCKET_NAME || '';
           const prefix = process.env.BACKUP_PREFIX || 'database_backups';
           const backupFormat = process.env.BACKUP_FORMAT || 'supabase-cli-r2-v1';
-          const retentionDays = Number(process.env.RETENTION_DAYS || 30);
+          const retentionDays = Number(process.env.RETENTION_DAYS || 15);
           const minKeep = Math.max(1, Number(process.env.MIN_BACKUPS_PER_SCHOOL || 3));
           if (!bucket) throw new Error('Missing R2_BUCKET_NAME');
 
@@ -892,89 +892,95 @@ jobs:
             const files = await listRemoteFiles(remoteDir);
             const byName = new Map(files.map(f => [String(f.Path || f.Name || ''), f]));
             const bundles = files
-              .map(f => ({ file: f, info: managedArtifactInfo(String(f.Path || f.Name || ''), slug) }))
+              .map(f => {
+                const name = String(f.Path || f.Name || '');
+                return { name, file: f, info: managedArtifactInfo(name, slug) };
+              })
               .filter(x => x.info?.kind === 'bundle')
-              .filter(x => byName.has(`${x.file.Path || x.file.Name}.sha256`) && byName.has(`${x.file.Path || x.file.Name}.manifest.json`))
-              .sort((a, b) => b.info.epochMs - a.info.epochMs || String(b.file.Path || b.file.Name).localeCompare(String(a.file.Path || a.file.Name)));
+              .filter(x => byName.has(`${x.name}.sha256`) && byName.has(`${x.name}.manifest.json`))
+              .sort((a, b) => b.info.epochMs - a.info.epochMs || b.name.localeCompare(a.name));
+
+            // Fail closed: do not delete anything unless this directory contains a complete restore point.
+            if (!bundles.length) {
+              console.warn(`Retention preserved [${slug}]: no complete backup set was found.`);
+              return { files, completeCount: 0, deleted: 0 };
+            }
+
             const cutoff = Date.now() - retentionDays * 86400 * 1000;
-            // Always preserve the newest complete, restorable backup, even when it is older than retention.
-            const newestComplete = bundles[0];
+            const newestName = bundles[0].name;
             let deleted = 0;
-            for (const { file, info } of bundles) {
-              const bundleName = String(file.Path || file.Name || '');
-              if (!bundleName || bundleName === String(newestComplete?.file.Path || newestComplete?.file.Name || '')) continue;
-              const parts = [file, byName.get(`${bundleName}.sha256`), byName.get(`${bundleName}.manifest.json`)];
+            for (const item of bundles) {
+              if (item.name === newestName) continue; // Keep at least one complete set, regardless of age.
+              const parts = [
+                item.file,
+                byName.get(`${item.name}.sha256`),
+                byName.get(`${item.name}.manifest.json`)
+              ];
               const times = parts.map(f => new Date(f?.ModTime).getTime());
-              if (times.some(t => !Number.isFinite(t))) {
-                console.warn(`Retention skipped ${bundleName}: invalid ModTime on one or more artifacts.`);
-                continue;
-              }
-              if (Math.max(...times) >= cutoff) continue;
-              // Delete sidecars first; retain the bundle if any deletion fails to avoid losing the restore point.
-              let setDeleted = true;
+              if (times.some(t => !Number.isFinite(t)) || Math.max(...times) >= cutoff) continue;
+
+              // Delete the bundle last, so a failed sidecar deletion leaves the dump recoverable.
+              let ok = true;
               for (const suffix of ['.manifest.json', '.sha256', '']) {
-                const remote = `${remoteDir}/${bundleName}${suffix}`;
+                const remote = `${remoteDir}/${item.name}${suffix}`;
                 try {
-                  await run('rclone', ['deletefile', remote, '--s3-no-check-bucket']);
+                  await run('rclone', [
+                    'deletefile', remote, '--s3-no-check-bucket',
+                    '--retries', '5', '--low-level-retries', '10',
+                    '--contimeout', '30s', '--timeout', '2m'
+                  ]);
                   console.log(`Retention deleted complete-set artifact: ${remote}`);
                 } catch (e) {
-                  setDeleted = false;
-                  console.warn(`Retention warning for ${remote}: ${String(e.message || e).slice(0, 1000)}`);
+                  ok = false;
+                  console.error(`Retention DELETE FAILED for ${remote}: ${String(e.message || e).slice(0, 1500)}`);
                   break;
                 }
               }
-              if (setDeleted) deleted++;
+              if (ok) deleted++;
             }
-            console.log(`Retention summary [${slug}]: complete_sets=${bundles.length}, deleted_sets=${deleted}, preserved_newest=${newestComplete ? String(newestComplete.file.Path || newestComplete.file.Name) : 'none'}`);
+            console.log(`Retention summary [${slug}]: complete_sets=${bundles.length}, deleted_sets=${deleted}, preserved_newest=${newestName}`);
+            return { files, completeCount: bundles.length, deleted };
           }
 
-          async function cleanupOrphansInDir(remoteDir, slug, label, days = retentionDays) {
-            const files = await listRemoteFiles(remoteDir);
+          async function cleanupOrphansInDir(remoteDir, slug, label, initialFiles, completeCount) {
+            if (completeCount < 1) {
+              console.warn(`Orphan cleanup preserved [${slug}]: no complete restore point exists.`);
+              return;
+            }
+            const files = initialFiles || await listRemoteFiles(remoteDir);
             const groups = new Map();
             for (const file of files) {
-              const info = managedArtifactInfo(String(file.Path || ''), slug);
+              const name = String(file.Path || file.Name || '');
+              const info = managedArtifactInfo(name, slug);
               if (!info) continue;
               if (!groups.has(info.base)) groups.set(info.base, new Map());
               groups.get(info.base).set(info.kind, file);
             }
 
-            const cutoff = Date.now() - days * 86400 * 1000;
-            let orphanSets = 0;
-            let deletedFiles = 0;
+            const cutoff = Date.now() - retentionDays * 86400 * 1000;
             for (const [base, parts] of groups) {
               const complete = parts.has('bundle') && parts.has('sha256') && parts.has('manifest');
               if (complete) continue;
+              const times = [...parts.values()].map(f => new Date(f?.ModTime).getTime());
+              if (times.some(t => !Number.isFinite(t)) || Math.max(...times) >= cutoff) continue;
 
-              // Conservative orphan rule: use the NEWEST timestamp among the surviving pieces.
-              // The set is deleted only when every existing piece is older than the
-              // retention window, so an upload currently in progress can never qualify.
-              const times = [...parts.values()]
-                .map(f => new Date(f.ModTime).getTime())
-                .filter(Number.isFinite);
-              if (!times.length) {
-                console.warn(`Orphan cleanup skipped [${label}] ${base}: no valid ModTime.`);
-                continue;
-              }
-              const newest = Math.max(...times);
-              if (newest >= cutoff) continue;
-
-              orphanSets++;
-              const orderedKinds = ['manifest', 'sha256', 'bundle'];
-              for (const kind of orderedKinds) {
+              // Orphan fragments are not restorable; delete only while a complete set exists.
+              for (const kind of ['manifest', 'sha256', 'bundle']) {
                 const file = parts.get(kind);
                 if (!file) continue;
-                const remote = `${remoteDir}/${file.Path}`;
+                const name = String(file.Path || file.Name || '');
                 try {
-                  await run('rclone', ['deletefile', remote, '--s3-no-check-bucket']);
-                  deletedFiles++;
-                  console.log(`Orphan cleanup deleted [${label}]: ${remote}`);
+                  await run('rclone', [
+                    'deletefile', `${remoteDir}/${name}`, '--s3-no-check-bucket',
+                    '--retries', '5', '--low-level-retries', '10',
+                    '--contimeout', '30s', '--timeout', '2m'
+                  ]);
+                  console.log(`Orphan cleanup deleted [${label}]: ${remoteDir}/${name}`);
                 } catch (e) {
-                  console.warn(`Orphan cleanup warning [${label}] for ${remote}: ${String(e.message || e).slice(0, 1000)}`);
+                  console.error(`Orphan DELETE FAILED [${label}] ${name}: ${String(e.message || e).slice(0, 1500)}`);
+                  break;
                 }
               }
-            }
-            if (orphanSets || deletedFiles) {
-              console.log(`Orphan cleanup summary [${label}] [${slug}]: sets=${orphanSets}, files_deleted=${deletedFiles}`);
             }
           }
 
@@ -989,9 +995,8 @@ jobs:
               } else uploadFail++;
             }
 
-            // Only age out complete restore points after at least one new backup was verified.
-            // Scan every school directory in the configured R2 prefix so removed/renamed D1 slugs
-            // cannot leave old backups behind indefinitely.
+            // Run retention only after at least one new backup was uploaded and verified.
+            // Enumerate R2 folders using JSON fields, then clean every managed slug.
             if (uploadOk > 0) {
               const root = `r2:${bucket}/${prefix}`;
               const directories = await run('rclone', [
@@ -1001,16 +1006,18 @@ jobs:
               ]);
               const directoryEntries = JSON.parse(directories.stdout || '[]');
               const slugs = [...new Set([
-                ...directoryEntries.map(x => String(x.Path || x.Name || '').replace(/\\/$/, '')),
+                ...directoryEntries.map(x => String(x.Name || x.Path || '').replace(/\\/$/, '')),
                 ...successfulSlugs
               ])].filter(x => /^[A-Za-z0-9_-]+$/.test(x));
               console.log(`Retention scan: directories=${slugs.length}, retention_days=${retentionDays}, min_complete_sets_per_school=1`);
               for (const slug of slugs) {
                 try {
-                  await cleanupCompleteRetention(slug);
-                  await cleanupOrphansInDir(`${root}/${slug}`, slug, 'main');
+                  const result = await cleanupCompleteRetention(slug);
+                  if (result.completeCount > 0) {
+                    await cleanupOrphansInDir(`${root}/${slug}`, slug, 'main', result.files, result.completeCount);
+                  }
                 } catch (e) {
-                  console.warn(`Retention warning [${slug}]: ${String(e.message || e).slice(0, 3000)}`);
+                  console.error(`Retention FAILED [${slug}]: ${String(e.message || e).slice(0, 3000)}`);
                 }
               }
             } else {
