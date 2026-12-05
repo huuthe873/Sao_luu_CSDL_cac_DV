@@ -811,6 +811,20 @@ jobs:
             }
           }
 
+          async function deleteRemoteFileVerified(remoteDir, fileName, label) {
+            const remote = `${remoteDir}/${fileName}`;
+            await run('rclone', [
+              'deletefile', remote, '--s3-no-check-bucket',
+              '--retries', '5', '--low-level-retries', '10',
+              '--contimeout', '30s', '--timeout', '2m'
+            ]);
+            // Confirm from a fresh remote listing; fail the job if the object is still present.
+            const remaining = await listRemoteFiles(remoteDir);
+            const stillExists = remaining.some(f => String(f.Path || f.Name || '') === fileName);
+            if (stillExists) throw new Error(`${label} verification failed: object still exists: ${remote}`);
+            console.log(`${label} deleted and verified: ${remote}`);
+          }
+
           function validVietnamStampToEpoch(stamp) {
             // Accept both v12 millisecond stamps and v11 second-only stamps.
             const m = String(stamp || '').match(/^(\d{2})-(\d{2})-(\d{2})(?:-(\d{3}))?_(\d{2})-(\d{2})-(\d{4})$/);
@@ -924,12 +938,7 @@ jobs:
               for (const suffix of ['.manifest.json', '.sha256', '']) {
                 const remote = `${remoteDir}/${item.name}${suffix}`;
                 try {
-                  await run('rclone', [
-                    'deletefile', remote, '--s3-no-check-bucket',
-                    '--retries', '5', '--low-level-retries', '10',
-                    '--contimeout', '30s', '--timeout', '2m'
-                  ]);
-                  console.log(`Retention deleted complete-set artifact: ${remote}`);
+                  await deleteRemoteFileVerified(remoteDir, `${item.name}${suffix}`, 'Retention');
                 } catch (e) {
                   ok = false;
                   console.error(`Retention DELETE FAILED for ${remote}: ${String(e.message || e).slice(0, 1500)}`);
@@ -974,12 +983,7 @@ jobs:
                 const name = String(file.Path || file.Name || '');
                 const remote = `${remoteDir}/${name}`;
                 try {
-                  await run('rclone', [
-                    'deletefile', remote, '--s3-no-check-bucket',
-                    '--retries', '5', '--low-level-retries', '10',
-                    '--contimeout', '30s', '--timeout', '2m'
-                  ]);
-                  console.log(`Orphan cleanup deleted [${label}]: ${remote}`);
+                  await deleteRemoteFileVerified(remoteDir, name, `Orphan cleanup [${label}]`);
                   deletedFiles++;
                 } catch (e) {
                   console.error(`Orphan DELETE FAILED [${label}] ${name}: ${String(e.message || e).slice(0, 1500)}`);
