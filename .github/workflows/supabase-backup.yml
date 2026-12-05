@@ -25,7 +25,7 @@ concurrency:
 env:
   BACKUP_FORMAT: supabase-cli-r2-v1
   BACKUP_PREFIX: database_backups
-  RETENTION_DAYS: '30'
+  RETENTION_DAYS: '15'
   MIN_BACKUPS_PER_SCHOOL: '3'
   SUPABASE_CLI_VERSION: '2.117.0'
 
